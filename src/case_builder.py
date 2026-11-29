@@ -1,60 +1,170 @@
-#import necessary things
-import sys
-import shutil
-import os
+import re
+from pathlib import Path
 import numpy as np
+from PyFoam.RunDictionary.SolutionDirectory import SolutionDirectory
 from PyFoam.RunDictionary.ParsedParameterFile import ParsedParameterFile
 from PyFoam.Basics.DataStructures import Vector
 
-#take the inputs of angles of attacks and create the respectiveFolders in the results subdirectory
-def create_studyFolder_in_results(list_aoa: list[float]):
 
-    folder_name:str = "sweep_"
+def get_mesh_airfoil_geometry(case_dir: str | Path, patch_name: str = "walls") -> dict[str, float]:
+    """Extracts exact chord, Z-span, reference area, and built-in mesh AoA from polyMesh."""
+    poly_dir = Path(case_dir) / "constant" / "polyMesh"
 
-    for aoa in list_aoa:
-        folder_name = folder_name + f"_{aoa}"
+    boundary_txt = (poly_dir / "boundary").read_text()
+    pattern = rf"{patch_name}\s*\{{[^}}]*?nFaces\s+(\d+)\s*;[^}}]*?startFace\s+(\d+)\s*;"
+    match = re.search(pattern, boundary_txt, re.DOTALL)
+    if not match:
+        raise ValueError(f"Patch '{patch_name}' not found in {poly_dir / 'boundary'}")
 
-    target = os.path.join('results', folder_name)
-    os.makedirs(target, exist_ok=True)
+    n_faces = int(match.group(1))
+    start_face = int(match.group(2))
 
-    return target
+    faces_lines = (poly_dir / "faces").read_text().splitlines()
+    face_entries = [line.strip() for line in faces_lines if "(" in line and ")" in line]
+    wall_faces = face_entries[start_face : start_face + n_faces]
+
+    point_indices = set()
+    for face in wall_faces:
+        inside = face.split("(", 1)[1].rsplit(")", 1)[0]
+        point_indices.update(int(idx) for idx in inside.split())
+
+    points_lines = (poly_dir / "points").read_text().splitlines()
+    coord_entries = [
+        line.strip() for line in points_lines
+        if line.strip().startswith("(") and line.strip().endswith(")")
+    ]
+
+    wall_coords = np.array([
+        [float(v) for v in coord_entries[idx].strip("()").split()]
+        for idx in point_indices
+    ])
+
+    z_min = float(np.min(wall_coords[:, 2]))
+    z_max = float(np.max(wall_coords[:, 2]))
+    span_z = z_max - z_min
+
+    plane_pts = wall_coords[np.isclose(wall_coords[:, 2], z_min)]
+    le_idx = int(np.argmin(plane_pts[:, 0]))
+    te_idx = int(np.argmax(plane_pts[:, 0]))
+
+    x_le, y_le, _ = plane_pts[le_idx]
+    x_te, y_te, _ = plane_pts[te_idx]
+
+    dx = x_te - x_le
+    dy = y_le - y_te
+
+    chord = float(np.hypot(dx, dy))
+    alpha_mesh_deg = float(np.degrees(np.arctan2(dy, dx)))
+    aref = chord * span_z
+
+    return {
+        "chord": chord,
+        "span_z": span_z,
+        "Aref": aref,
+        "alpha_mesh_deg": alpha_mesh_deg,
+    }
 
 
-    
-def create_subfolders_in_study(list_aoa: list[float], studyFolder):
-
-    for aoa in list_aoa:
-        shutil.copytree('baseCase', os.path.join(studyFolder, f"{aoa}"), dirs_exist_ok=True)
-
-
-
-def update_aoa_in_case(case_dir:dir, aoa:float, Umag:float):
-
-    Ux = Umag * np.cos(aoa * np.pi / 180)
-    Uy = Umag * np.sin(aoa * np.pi / 180)
-
-    Lx = np.sin(aoa * np.pi / 180)
-    Ly = np.cos(aoa * np.pi / 180)
-
-    Dx = np.cos(aoa * np.pi / 180)
-    Dy = - np.sin(aoa * np.pi / 180)
-
-    controlDict = ParsedParameterFile(case_dir + "/system/controlDict")
-    controlDict["functions"]["forceCoeffs1"]["liftDir"] = Vector(Lx, Ly, 0)
-    controlDict["functions"]["forceCoeffs1"]["dragDir"] = Vector(Dx, Dy, 0)
-    controlDict.writeFile()
-
-    UinitialDict = ParsedParameterFile(case_dir + "/0/U")
-    UinitialDict["internalField"] = ["uniform", Vector(Ux, Uy, 0)]
-    UinitialDict.writeFile()
+def create_study_folder(aoa_list: list[float], results_root: str | Path = "results") -> Path:
+    """Creates a timestamped or descriptive study directory inside results_root."""
+    tag = "_".join(f"{a:g}" for a in aoa_list)
+    study_path = Path(results_root) / f"sweep_{tag}"
+    study_path.mkdir(parents=True, exist_ok=True)
+    return study_path
 
 
-def update_all_aoa(studyFolder: dir, list_aoa: list[float], Umag:float):
+def clone_subfolders(aoa_list: list[float], study_folder: str | Path, base_case: str | Path = "baseCase") -> None:
+    """Clones the base OpenFOAM case for each Angle of Attack using SolutionDirectory."""
+    base_dir = SolutionDirectory(str(base_case), archive=None, paraviewLink=False)
+    for aoa in aoa_list:
+        target_path = Path(study_folder) / f"{aoa:.1f}"
+        if not target_path.exists():
+            base_dir.cloneCase(str(target_path))
 
-    for aoa in list_aoa:
-        case_path = os.path.join(studyFolder, f'{aoa}')
-        update_aoa_in_case(case_path, aoa, Umag)
+
+def update_aoa_in_case(
+    case_dir: str | Path,
+    aoa_deg: float,
+    u_mag: float,
+    chord: float,
+    aref: float,
+) -> None:
+    """Updates velocity components in 0/U and forceCoeffs directions/references in system/controlDict."""
+    case_path = Path(case_dir)
+    rad = np.radians(aoa_deg)
+
+    # Freestream velocity decomposition
+    ux = u_mag * np.cos(rad)
+    uy = u_mag * np.sin(rad)
+    vel_str = f"uniform ({ux:.6f} {uy:.6f} 0)"
+
+    # Aerodynamic force projection axes (Lift perpendicular, Drag parallel to flow)
+    lx, ly = -np.sin(rad), np.cos(rad)
+    dx, dy = np.cos(rad), np.sin(rad)
+
+    # 1. Update system/controlDict
+    control_dict = ParsedParameterFile(str(case_path / "system" / "controlDict"))
+    fc = control_dict["functions"]["forceCoeffs1"]
+    fc["liftDir"] = Vector(float(lx), float(ly), 0.0)
+    fc["dragDir"] = Vector(float(dx), float(dy), 0.0)
+    fc["pitchAxis"] = Vector(0.0, 0.0, 1.0)
+    fc["magUInf"] = float(u_mag)
+    fc["lRef"] = float(chord)
+    fc["Aref"] = float(aref)
+    control_dict.writeFile()
+
+    # 2. Update 0/U (internalField and outer boundary patches)
+    u_dict = ParsedParameterFile(str(case_path / "0" / "U"))
+    u_dict["internalField"] = vel_str
+
+    for patch_name, patch_data in u_dict["boundaryField"].items():
+        if isinstance(patch_data, dict):
+            if "freestreamValue" in patch_data:
+                patch_data["freestreamValue"] = vel_str
+            elif "value" in patch_data and patch_data.get("type") in (
+                "fixedValue", "inletOutlet", "freestream", "freestreamVelocity"
+            ):
+                patch_data["value"] = vel_str
+
+    u_dict.writeFile()
 
 
-#for each angle of attack create a copy of the baseCase files
-#based on the angle of attack update the velocity decomposition and also the controlDict vector
+def update_all_aoa(
+    study_folder: str | Path,
+    aoa_list: list[float],
+    u_mag: float,
+    base_case: str | Path = "baseCase",
+) -> dict[str, float]:
+    """Audits baseCase mesh geometry and configures every AoA subfolder."""
+    geom = get_mesh_airfoil_geometry(base_case)
+    print(
+        f"Mesh audit -> Chord: {geom['chord']:.4f} m | "
+        f"Span: {geom['span_z']:.4f} m | Aref: {geom['Aref']:.4f} m^2 | "
+        f"Built-in mesh AoA: {geom['alpha_mesh_deg']:.4f} deg"
+    )
+
+    for aoa in aoa_list:
+        case_path = Path(study_folder) / f"{aoa:.1f}"
+        update_aoa_in_case(
+            case_dir=case_path,
+            aoa_deg=aoa,
+            u_mag=u_mag,
+            chord=geom["chord"],
+            aref=geom["Aref"],
+        )
+
+    return geom
+
+def get_reynolds_number(u_mag:float, base_case: str | Path = "baseCase") -> float:
+    """Returns the reynolds number based in a baseCase path."""
+    case_path = Path(base_case)
+
+    transport_props = ParsedParameterFile(str(case_path / 'constant' / 'transportProperties'))
+    nu = float(transport_props["nu"])
+
+    control_dict = ParsedParameterFile(str(case_path / "system" / "controlDict"))
+    ref_length = float(control_dict["functions"]["forceCoeffs1"]["lRef"])
+
+    reynolds: float = ref_length * u_mag / nu
+
+    return reynolds
