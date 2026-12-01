@@ -6,8 +6,8 @@ from PyFoam.RunDictionary.ParsedParameterFile import ParsedParameterFile
 from PyFoam.Basics.DataStructures import Vector
 
 
-def get_mesh_airfoil_geometry(case_dir: str | Path, patch_name: str = "walls") -> dict[str, float]:
-    """Extracts exact chord, Z-span, reference area, and built-in mesh AoA from polyMesh."""
+def get_mesh_airfoil_geometry(case_dir: str | Path, patch_name: str = "airfoil") -> dict[str, float]:
+    """Extracts exact chord, Y-span, reference area, and built-in mesh AoA from polyMesh (X-Z plane)."""
     poly_dir = Path(case_dir) / "constant" / "polyMesh"
 
     boundary_txt = (poly_dir / "boundary").read_text()
@@ -39,27 +39,27 @@ def get_mesh_airfoil_geometry(case_dir: str | Path, patch_name: str = "walls") -
         for idx in point_indices
     ])
 
-    z_min = float(np.min(wall_coords[:, 2]))
-    z_max = float(np.max(wall_coords[:, 2]))
-    span_z = z_max - z_min
+    y_min = float(np.min(wall_coords[:, 1]))
+    y_max = float(np.max(wall_coords[:, 1]))
+    span_y = y_max - y_min
 
-    plane_pts = wall_coords[np.isclose(wall_coords[:, 2], z_min)]
+    plane_pts = wall_coords[np.isclose(wall_coords[:, 1], y_min)]
     le_idx = int(np.argmin(plane_pts[:, 0]))
     te_idx = int(np.argmax(plane_pts[:, 0]))
 
-    x_le, y_le, _ = plane_pts[le_idx]
-    x_te, y_te, _ = plane_pts[te_idx]
+    x_le, _, z_le = plane_pts[le_idx]
+    x_te, _, z_te = plane_pts[te_idx]
 
     dx = x_te - x_le
-    dy = y_le - y_te
+    dz = z_le - z_te
 
-    chord = float(np.hypot(dx, dy))
-    alpha_mesh_deg = float(np.degrees(np.arctan2(dy, dx)))
-    aref = chord * span_z
+    chord = float(np.hypot(dx, dz))
+    alpha_mesh_deg = float(np.degrees(np.arctan2(dz, dx)))
+    aref = chord * span_y
 
     return {
         "chord": chord,
-        "span_z": span_z,
+        "span_z": span_y,  # mantido como 'span_z' para compatibilidade com o resto do código
         "Aref": aref,
         "alpha_mesh_deg": alpha_mesh_deg,
     }
@@ -89,25 +89,25 @@ def update_aoa_in_case(
     chord: float,
     aref: float,
 ) -> None:
-    """Updates velocity components in 0/U and forceCoeffs directions/references in system/controlDict."""
+    """Updates velocity components in 0/U and forceCoeffs directions/references in system/controlDict (X-Z plane)."""
     case_path = Path(case_dir)
     rad = np.radians(aoa_deg)
 
-    # Freestream velocity decomposition
+    # Freestream velocity decomposition in X-Z plane (+X aft, +Z up, Y span)
     ux = u_mag * np.cos(rad)
-    uy = u_mag * np.sin(rad)
-    vel_str = f"uniform ({ux:.6f} {uy:.6f} 0)"
+    uz = u_mag * np.sin(rad)
+    vel_str = f"uniform ({ux:.6f} 0 {uz:.6f})"
 
     # Aerodynamic force projection axes (Lift perpendicular, Drag parallel to flow)
-    lx, ly = -np.sin(rad), np.cos(rad)
-    dx, dy = np.cos(rad), np.sin(rad)
+    lx, lz = -np.sin(rad), np.cos(rad)
+    dx, dz = np.cos(rad), np.sin(rad)
 
     # 1. Update system/controlDict
     control_dict = ParsedParameterFile(str(case_path / "system" / "controlDict"))
     fc = control_dict["functions"]["forceCoeffs1"]
-    fc["liftDir"] = Vector(float(lx), float(ly), 0.0)
-    fc["dragDir"] = Vector(float(dx), float(dy), 0.0)
-    fc["pitchAxis"] = Vector(0.0, 0.0, 1.0)
+    fc["liftDir"] = Vector(float(lx), 0.0, float(lz))
+    fc["dragDir"] = Vector(float(dx), 0.0, float(dz))
+    fc["pitchAxis"] = Vector(0.0, 1.0, 0.0)
     fc["magUInf"] = float(u_mag)
     fc["lRef"] = float(chord)
     fc["Aref"] = float(aref)
@@ -121,7 +121,7 @@ def update_aoa_in_case(
         if isinstance(patch_data, dict):
             if "freestreamValue" in patch_data:
                 patch_data["freestreamValue"] = vel_str
-            elif "value" in patch_data and patch_data.get("type") in (
+            if "value" in patch_data and patch_data.get("type") in (
                 "fixedValue", "inletOutlet", "freestream", "freestreamVelocity"
             ):
                 patch_data["value"] = vel_str
@@ -155,11 +155,12 @@ def update_all_aoa(
 
     return geom
 
-def get_reynolds_number(u_mag:float, base_case: str | Path = "baseCase") -> float:
+
+def get_reynolds_number(u_mag: float, base_case: str | Path = "baseCase") -> float:
     """Returns the reynolds number based in a baseCase path."""
     case_path = Path(base_case)
 
-    transport_props = ParsedParameterFile(str(case_path / 'constant' / 'transportProperties'))
+    transport_props = ParsedParameterFile(str(case_path / "constant" / "transportProperties"))
     nu = float(transport_props["nu"])
 
     control_dict = ParsedParameterFile(str(case_path / "system" / "controlDict"))

@@ -102,9 +102,9 @@ def main(args: argparse.Namespace) -> None:
         re_number = case_builder.get_reynolds_number(u_inf, args.base_case)
 
         # 1. Build symmetric C-grid mesh in baseCase
-        mesh_generator.generate_naca0012_blockmesh(args.base_case)
-        block_mesh = UtilityRunner(argv=["blockMesh", "-case", str(args.base_case)], silent=True)
-        block_mesh.start()
+        #mesh_generator.generate_naca0012_blockmesh(args.base_case)
+        #block_mesh = UtilityRunner(argv=["blockMesh", "-case", str(args.base_case)], silent=True)
+        #block_mesh.start()
 
         # 2. Clone cases and configure AoA + forceCoeffs
         study_folder = case_builder.create_study_folder(aoa_list)
